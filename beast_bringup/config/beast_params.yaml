@@ -36,6 +36,17 @@ battery_monitor:
     max_voltage: 13.0                # volts - maximum valid reading
     update_rate: 5.0                 # Hz - how often to check battery
 
+speech_node:
+  ros__parameters:
+    tts_engine: 'piper'                # 'piper' or 'espeak'
+    piper_python: '/home/don/piper_venv/bin/python'
+    piper_data_dir: '/home/don/piper_voices'
+    piper_voice: 'en_US-norman-medium'
+    piper_sample_rate: 22050           # must match the voice's .onnx.json
+    piper_length_scale: 1.0            # <1.0 = faster, >1.0 = slower
+    audio_device: 'plughw:USBAudio,0'
+    max_queue: 3
+
 oled_display:
   ros__parameters:
     display_update_rate: 2.0   # Hz - how often to update display

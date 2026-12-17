@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 import math
-import subprocess
 from enum import Enum
 
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import LaserScan
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, String
 
 
 class State(Enum):
@@ -34,15 +33,13 @@ class SafetyStop(Node):
         self.safety_stop_pub = self.create_publisher(
             Bool, self.safety_stop_topic, 10
         )
+        self.speak_pub = self.create_publisher(String, 'speak', 10)   # spoken by speech_node
         
         self.get_logger().info(f'Safety Stop initialized - danger distance: {self.danger_distance}m')
 
     def speak(self, text):
-        """Use espeak to speak the warning"""
-        try:
-            subprocess.Popen(['espeak', text], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception as e:
-            self.get_logger().warn(f'Failed to speak: {e}')
+        """Ask speech_node to speak the warning"""
+        self.speak_pub.publish(String(data=text))
 
     def laser_callback(self, msg: LaserScan):
         self.state = State.FREE

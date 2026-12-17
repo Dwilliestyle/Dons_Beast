@@ -31,6 +31,36 @@ class VoiceAssistant(Node):
         self.light_client_io5 = self.create_client(SetLEDBrightness, 'ugv/set_headlights_io5')
         self._lights_timer = None
 
+        # Text-to-speech — same Piper setup as speech_node, but the voice assistant
+        # speaks directly so speak() can block until the answer is finished.
+        self.declare_parameter('tts_engine', 'piper')              # 'piper' or 'espeak'
+        self.declare_parameter('piper_python', '/home/don/piper_venv/bin/python')
+        self.declare_parameter('piper_data_dir', '/home/don/piper_voices')
+        self.declare_parameter('piper_voice', 'en_US-norman-medium')
+        self.declare_parameter('piper_sample_rate', 22050)          # must match the voice's .onnx.json
+        self.declare_parameter('piper_length_scale', 1.0)          # <1.0 faster, >1.0 slower
+        self.declare_parameter('audio_device', 'plughw:USBAudio,0')
+        self.tts_engine = self.get_parameter('tts_engine').value
+        self.piper_python = self.get_parameter('piper_python').value
+        self.piper_data_dir = self.get_parameter('piper_data_dir').value
+        self.piper_voice = self.get_parameter('piper_voice').value
+        self.piper_sample_rate = self.get_parameter('piper_sample_rate').value
+        self.piper_length_scale = self.get_parameter('piper_length_scale').value
+        self.audio_device = self.get_parameter('audio_device').value
+
+        # Pre-render the fixed phrases once so "Yes?" plays instantly on the wake word
+        # (Piper takes about a second to load the voice on every call).
+        self._phrase_cache = {}
+        if self.tts_engine == 'piper':
+            for phrase in ("Yes?", "I didn't catch that"):
+                audio = self._synthesize(phrase)
+                if audio:
+                    self._phrase_cache[phrase] = audio
+            self.get_logger().info(f'TTS: Piper ({self.piper_voice}), '
+                                   f'{len(self._phrase_cache)} phrases cached')
+        else:
+            self.get_logger().info('TTS: espeak')
+
         self.get_logger().info('Voice Assistant ready!')
         self.get_logger().info('Say "Hey Beast" to activate...')
 
@@ -106,17 +136,41 @@ class VoiceAssistant(Node):
         
     # ---------- Existing methods ----------
 
+    def _synthesize(self, text):
+        """Run Piper and return raw 16-bit mono PCM bytes (None on failure)."""
+        cmd = [self.piper_python, '-m', 'piper',
+               '--data-dir', self.piper_data_dir,
+               '-m', self.piper_voice,
+               '--length-scale', str(self.piper_length_scale),
+               '--output-raw', '--', text]
+        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if result.returncode != 0 or not result.stdout:
+            self.get_logger().error(f'Piper failed: {result.stderr.decode(errors="ignore").strip()}')
+            return None
+        return result.stdout
+
     def speak(self, text):
-        """Use espeak to make the robot speak — blocking so we know when it's done"""
+        """Make the robot speak — blocking so we know when it's done"""
         self.get_logger().info(f'Speaking: {text}')
-        espeak = subprocess.Popen(['espeak', '-a', '200', '-s', '130', '--stdout', text],
-                                  stdout=subprocess.PIPE)
-        aplay = subprocess.run(['aplay', '-q', '-D', 'plughw:USBAudio,0'],
-                               stdin=espeak.stdout, stderr=subprocess.PIPE, text=True)
-        espeak.stdout.close()
-        espeak.wait()
+        if self.tts_engine == 'piper':
+            audio = self._phrase_cache.get(text) or self._synthesize(text)
+            if audio is None:
+                return
+            aplay = subprocess.run(['aplay', '-q', '-D', self.audio_device,
+                                    '-r', str(self.piper_sample_rate),
+                                    '-f', 'S16_LE', '-c', '1', '-t', 'raw'],
+                                   input=audio, stderr=subprocess.PIPE)
+            err = aplay.stderr.decode(errors='ignore').strip()
+        else:
+            espeak = subprocess.Popen(['espeak', '-a', '200', '-s', '130', '--stdout', text],
+                                      stdout=subprocess.PIPE)
+            aplay = subprocess.run(['aplay', '-q', '-D', self.audio_device],
+                                   stdin=espeak.stdout, stderr=subprocess.PIPE, text=True)
+            espeak.stdout.close()
+            espeak.wait()
+            err = aplay.stderr.strip()
         if aplay.returncode != 0:
-            self.get_logger().error(f'aplay failed: {aplay.stderr.strip()}')
+            self.get_logger().error(f'aplay failed: {err}')
             
     def record_audio(self, duration=3):
         filename_48k = f'/tmp/voice_48k_{datetime.now().strftime("%Y%m%d_%H%M%S")}.wav'

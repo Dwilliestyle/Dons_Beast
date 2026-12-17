@@ -2,9 +2,7 @@
 
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import Float32
-import subprocess
-import threading
+from std_msgs.msg import Float32, String
 
 try:
     import smbus
@@ -53,6 +51,7 @@ class BatteryMonitor(Node):
         
         # Create publisher
         self.voltage_pub = self.create_publisher(Float32, 'battery_voltage', 10)
+        self.speak_pub = self.create_publisher(String, 'speak', 10)   # spoken by speech_node
         
         # Create timer
         timer_period = 1.0 / update_rate
@@ -61,30 +60,8 @@ class BatteryMonitor(Node):
         self.get_logger().info('Battery monitor node started')
     
     def play_audio_warning(self, message):
-        """Play an audible warning using espeak"""
-        try:
-            espeak_proc = subprocess.Popen(
-                ['espeak', '--stdout', message],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL
-            )
-            aplay_proc = subprocess.Popen(
-                ['aplay', '-D', 'plughw:USBAudio,0'],
-                stdin=espeak_proc.stdout,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE
-            )
-            espeak_proc.stdout.close()  # let aplay receive SIGPIPE if espeak exits early
-
-            def _log_aplay_errors(proc, logger):
-                err = proc.communicate()[1]
-                if proc.returncode != 0:
-                    logger.error(f'aplay failed: {err.decode(errors="ignore")}')
-            threading.Thread(
-                target=_log_aplay_errors, args=(aplay_proc, self.get_logger()), daemon=True
-            ).start()
-        except Exception as e:
-            self.get_logger().error(f'Could not play audio warning: {e}')
+        """Ask speech_node to say the warning (Piper or espeak, set in beast_params.yaml)"""
+        self.speak_pub.publish(String(data=message))
     
     def read_battery(self):
         """Read battery voltage from INA219 sensor"""

@@ -53,6 +53,16 @@ def generate_launch_description():
             emulate_tty=True,
         ),
 
+        # Speech Node (Piper TTS) — any node can publish text on /speak
+        Node(
+            package='beast_utils',
+            executable='speech_node',
+            name='speech_node',
+            parameters=[config_file, {'use_sim_time': use_sim_time}],
+            output='screen',
+            emulate_tty=True,
+        ),
+
         # OLED Display Node
         Node(
             package='beast_utils',

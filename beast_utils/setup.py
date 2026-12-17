@@ -26,7 +26,8 @@ setup(
         'console_scripts': [
             'battery_monitor = beast_utils.battery_monitor:main',
             'oled_display = beast_utils.oled_display:main',
-            'safety_stop = beast_utils.safety_stop:main'
+            'safety_stop = beast_utils.safety_stop:main',
+            'speech_node = beast_utils.speech_node:main',
         ],
     },
 )
