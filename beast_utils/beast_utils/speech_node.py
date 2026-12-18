@@ -23,6 +23,7 @@ Parameters:
   max_queue           messages waiting beyond this are dropped
 """
 
+import fcntl
 import queue
 import subprocess
 import threading
@@ -30,6 +31,10 @@ import threading
 import rclpy
 from rclpy.node import Node
 from std_msgs.msg import String
+
+# Shared with voice_assistant.py: whoever holds this lock owns the sound card,
+# the other waits its turn instead of failing with 'Device or resource busy'.
+AUDIO_LOCK = '/tmp/beast_audio.lock'
 
 
 class SpeechNode(Node):
@@ -97,6 +102,8 @@ class SpeechNode(Node):
             text = self.queue.get()
             try:
                 tts_cmd, aplay_cmd = self._commands(text)
+                lock = open(AUDIO_LOCK, 'w')
+                fcntl.flock(lock, fcntl.LOCK_EX)     # wait until the sound card is free
                 tts_proc = subprocess.Popen(
                     tts_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
                 )
@@ -107,6 +114,7 @@ class SpeechNode(Node):
                 tts_proc.stdout.close()  # let aplay see EOF / SIGPIPE
                 err = aplay_proc.communicate()[1]   # wait until finished speaking
                 tts_proc.wait()
+                lock.close()                          # releases the lock
                 if aplay_proc.returncode != 0:
                     self.get_logger().error(f'aplay failed: {err.decode(errors="ignore")}')
                 elif tts_proc.returncode != 0:

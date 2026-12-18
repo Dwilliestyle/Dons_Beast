@@ -3,6 +3,8 @@
 import rclpy
 from rclpy.node import Node
 import subprocess
+import fcntl
+import array
 import speech_recognition as sr
 from datetime import datetime
 import os
@@ -17,6 +19,10 @@ from beast_msgs.srv import SetLEDBrightness
 from beast_interaction import sound_localizer
 from rclpy.signals import SignalHandlerOptions
 from rclpy.executors import ExternalShutdownException
+
+# Shared with speech_node.py so the two take turns on the sound card
+AUDIO_LOCK = '/tmp/beast_audio.lock'
+
 
 class VoiceAssistant(Node):
     def __init__(self):
@@ -40,6 +46,10 @@ class VoiceAssistant(Node):
         self.declare_parameter('piper_sample_rate', 22050)          # must match the voice's .onnx.json
         self.declare_parameter('piper_length_scale', 1.0)          # <1.0 faster, >1.0 slower
         self.declare_parameter('audio_device', 'plughw:USBAudio,0')
+        self.declare_parameter('wake_reply', "I'm listening.")      # said after "Hey Beast"
+        self.declare_parameter('trim_threshold', 800)               # trailing audio quieter than this is cut (0 = off)
+        self.wake_reply = self.get_parameter('wake_reply').value
+        self.trim_threshold = self.get_parameter('trim_threshold').value
         self.tts_engine = self.get_parameter('tts_engine').value
         self.piper_python = self.get_parameter('piper_python').value
         self.piper_data_dir = self.get_parameter('piper_data_dir').value
@@ -48,11 +58,11 @@ class VoiceAssistant(Node):
         self.piper_length_scale = self.get_parameter('piper_length_scale').value
         self.audio_device = self.get_parameter('audio_device').value
 
-        # Pre-render the fixed phrases once so "Yes?" plays instantly on the wake word
+        # Pre-render the fixed phrases once so the wake reply plays instantly on the wake word
         # (Piper takes about a second to load the voice on every call).
         self._phrase_cache = {}
         if self.tts_engine == 'piper':
-            for phrase in ("Yes?", "I didn't catch that"):
+            for phrase in (self.wake_reply, "I didn't catch that"):
                 audio = self._synthesize(phrase)
                 if audio:
                     self._phrase_cache[phrase] = audio
@@ -147,7 +157,18 @@ class VoiceAssistant(Node):
         if result.returncode != 0 or not result.stdout:
             self.get_logger().error(f'Piper failed: {result.stderr.decode(errors="ignore").strip()}')
             return None
-        return result.stdout
+        return self._trim_tail(result.stdout)
+
+    def _trim_tail(self, audio):
+        """Cut the quiet breath/hiss Piper sometimes leaves after short phrases."""
+        if self.trim_threshold <= 0:
+            return audio
+        samples = array.array('h', audio)          # 16-bit signed PCM
+        end = len(samples)
+        while end > 0 and abs(samples[end - 1]) < self.trim_threshold:
+            end -= 1
+        end = min(len(samples), end + int(0.05 * self.piper_sample_rate))   # keep 50 ms so it doesn't clip
+        return samples[:end].tobytes()
 
     def speak(self, text):
         """Make the robot speak — blocking so we know when it's done"""
@@ -156,18 +177,23 @@ class VoiceAssistant(Node):
             audio = self._phrase_cache.get(text) or self._synthesize(text)
             if audio is None:
                 return
-            aplay = subprocess.run(['aplay', '-q', '-D', self.audio_device,
-                                    '-r', str(self.piper_sample_rate),
-                                    '-f', 'S16_LE', '-c', '1', '-t', 'raw'],
-                                   input=audio, stderr=subprocess.PIPE)
+            with open(AUDIO_LOCK, 'w') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)    # wait if speech_node is talking
+                aplay = subprocess.run(['aplay', '-q', '-D', self.audio_device,
+                                        '-r', str(self.piper_sample_rate),
+                                        '-f', 'S16_LE', '-c', '1', '-t', 'raw'],
+                                       input=audio, stderr=subprocess.PIPE)
             err = aplay.stderr.decode(errors='ignore').strip()
         else:
+            lock = open(AUDIO_LOCK, 'w')
+            fcntl.flock(lock, fcntl.LOCK_EX)
             espeak = subprocess.Popen(['espeak', '-a', '200', '-s', '130', '--stdout', text],
                                       stdout=subprocess.PIPE)
             aplay = subprocess.run(['aplay', '-q', '-D', self.audio_device],
                                    stdin=espeak.stdout, stderr=subprocess.PIPE, text=True)
             espeak.stdout.close()
             espeak.wait()
+            lock.close()
             err = aplay.stderr.strip()
         if aplay.returncode != 0:
             self.get_logger().error(f'aplay failed: {err}')
@@ -275,7 +301,7 @@ class VoiceAssistant(Node):
                     if angle is not None:
                         self.get_logger().info(f'Speaker at {angle:.1f}° — rotating to face')
                         self.rotate_to_angle(angle)
-                    self.speak("Yes?")
+                    self.speak(self.wake_reply)
 
                     self.get_logger().info('Listening for question...')
                     question_file = self.record_audio(duration=5)
