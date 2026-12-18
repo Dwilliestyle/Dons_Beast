@@ -1,130 +1,104 @@
 #!/usr/bin/env python3
+"""
+battery_monitor.py
+------------------
+Spoken low-battery warnings for the Beast.
+
+The voltage now comes from the ESP32 bridge (/voltage) instead of reading the
+INA219 over I2C from the Pi. The ESP32 already owns that chip, and the Pi's
+direct reads were occasionally corrupted (9.3 V glitches on an 11.4 V pack),
+which caused false warnings.
+
+Readings are averaged over a short window so a single bad sample or a motor
+current spike can't trigger a warning.
+
+Subscribed Topics:
+  /voltage  (std_msgs/Float32)  — from esp32_bridge
+
+Published Topics:
+  /speak    (std_msgs/String)   — spoken by speech_node
+
+Parameters:
+  low_voltage_threshold       volts, say "Low battery warning"
+  critical_voltage_threshold  volts, say "Critical battery..."
+  recover_margin              volts above low threshold before warnings re-arm
+  average_window              seconds of readings to average
+  min_voltage / max_voltage   readings outside this range are ignored
+"""
+
+import time
+from collections import deque
 
 import rclpy
 from rclpy.node import Node
 from std_msgs.msg import Float32, String
 
-try:
-    import smbus
-    SMBUS_AVAILABLE = True
-except ImportError:
-    SMBUS_AVAILABLE = False
-
 
 class BatteryMonitor(Node):
     def __init__(self):
         super().__init__('battery_monitor')
-        
-        # Declare parameters
-        self.declare_parameter('i2c_bus', 1)
-        self.declare_parameter('ina219_address', 0x42)
+
         self.declare_parameter('low_voltage_threshold', 10.0)
         self.declare_parameter('critical_voltage_threshold', 9.5)
+        self.declare_parameter('recover_margin', 0.3)
+        self.declare_parameter('average_window', 10.0)   # seconds
         self.declare_parameter('min_voltage', 6.0)
         self.declare_parameter('max_voltage', 13.0)
-        self.declare_parameter('update_rate', 5.0)  # Hz
-        
-        # Get parameters
-        i2c_bus = self.get_parameter('i2c_bus').get_parameter_value().integer_value
-        self.ina219_addr = self.get_parameter('ina219_address').get_parameter_value().integer_value
-        self.low_voltage = self.get_parameter('low_voltage_threshold').get_parameter_value().double_value
-        self.critical_voltage = self.get_parameter('critical_voltage_threshold').get_parameter_value().double_value
-        self.min_voltage = self.get_parameter('min_voltage').get_parameter_value().double_value
-        self.max_voltage = self.get_parameter('max_voltage').get_parameter_value().double_value
-        update_rate = self.get_parameter('update_rate').get_parameter_value().double_value
-        
-        # Battery warning flags (to only warn once per threshold)
+
+        self.low_voltage = self.get_parameter('low_voltage_threshold').value
+        self.critical_voltage = self.get_parameter('critical_voltage_threshold').value
+        self.recover_margin = self.get_parameter('recover_margin').value
+        self.window = self.get_parameter('average_window').value
+        self.min_voltage = self.get_parameter('min_voltage').value
+        self.max_voltage = self.get_parameter('max_voltage').value
+
+        self.samples = deque()          # (timestamp, voltage)
         self.low_battery_warned = False
         self.critical_battery_warned = False
-        
-        # Initialize I2C
-        self.i2c_bus = None
-        if SMBUS_AVAILABLE:
-            try:
-                self.i2c_bus = smbus.SMBus(i2c_bus)
-                self.get_logger().info(f'Initialized I2C bus {i2c_bus} for INA219 at address 0x{self.ina219_addr:02X}')
-            except Exception as e:
-                self.get_logger().error(f'Could not initialize I2C: {e}')
-                self.i2c_bus = None
-        else:
-            self.get_logger().error('smbus library not available - battery monitoring disabled')
-        
-        # Create publisher
-        self.voltage_pub = self.create_publisher(Float32, 'battery_voltage', 10)
-        self.speak_pub = self.create_publisher(String, 'speak', 10)   # spoken by speech_node
-        
-        # Create timer
-        timer_period = 1.0 / update_rate
-        self.timer = self.create_timer(timer_period, self.read_battery)
-        
-        self.get_logger().info('Battery monitor node started')
-    
-    def play_audio_warning(self, message):
-        """Ask speech_node to say the warning (Piper or espeak, set in beast_params.yaml)"""
-        self.speak_pub.publish(String(data=message))
-    
-    def read_battery(self):
-        """Read battery voltage from INA219 sensor"""
-        if not self.i2c_bus:
+
+        self.speak_pub = self.create_publisher(String, 'speak', 10)
+        self.create_subscription(Float32, 'voltage', self.voltage_callback, 10)
+        self.create_timer(1.0, self.check_battery)
+
+        self.get_logger().info(
+            f'Battery monitor started — using /voltage from ESP32, '
+            f'{self.window:.0f}s average, low {self.low_voltage}V, '
+            f'critical {self.critical_voltage}V')
+
+    def voltage_callback(self, msg: Float32):
+        v = msg.data
+        if self.min_voltage < v < self.max_voltage:
+            now = time.time()
+            self.samples.append((now, v))
+            while self.samples and now - self.samples[0][0] > self.window:
+                self.samples.popleft()
+
+    def check_battery(self):
+        # Need most of a full window before judging, so startup can't false-trigger
+        if not self.samples or self.samples[-1][0] - self.samples[0][0] < self.window * 0.8:
             return
-        
-        try:
-            REG_BUSVOLTAGE = 0x02
-            
-            # Read the bus voltage register
-            raw = self.i2c_bus.read_word_data(self.ina219_addr, REG_BUSVOLTAGE)
-            
-            # Swap bytes (INA219 is big-endian)
-            raw = ((raw & 0xFF) << 8) | ((raw & 0xFF00) >> 8)
-            
-            # Extract voltage (bits 3-15, LSB = 4mV)
-            voltage = (raw >> 3) * 0.004
-            
-            # Sanity check - typical range for robot battery
-            if self.min_voltage < voltage < self.max_voltage:
-                # Publish voltage
-                voltage_msg = Float32()
-                voltage_msg.data = voltage
-                self.voltage_pub.publish(voltage_msg)
-                
-                self.get_logger().debug(f'Battery voltage: {voltage:.2f}V')
-                
-                # Check battery levels and issue warnings
-                if voltage < self.critical_voltage:
-                    self.get_logger().error(f'🔴 CRITICAL BATTERY: {voltage:.2f}V - Stop and recharge immediately!')
-                    if not self.critical_battery_warned:
-                        self.play_audio_warning('Critical battery. Stop and recharge immediately')
-                        self.critical_battery_warned = True
-                        self.low_battery_warned = True  # Set both flags
-                        
-                elif voltage < self.low_voltage:
-                    self.get_logger().warn(f'⚠️  LOW BATTERY: {voltage:.2f}V - Consider recharging soon!')
-                    if not self.low_battery_warned:
-                        self.play_audio_warning('Low battery warning')
-                        self.low_battery_warned = True
-                        
-                else:
-                    # Reset warning flags when battery is good
-                    self.low_battery_warned = False
-                    self.critical_battery_warned = False
-            else:
-                self.get_logger().debug(f'Voltage reading out of range: {voltage:.2f}V')
-                
-        except OSError as e:
-            # Resource temporarily unavailable - normal if ESP32 is also accessing I2C
-            if e.errno == 11:
-                self.get_logger().debug('I2C busy, will retry next cycle')
-            else:
-                self.get_logger().debug(f'I2C error: {e}')
-                
-        except Exception as e:
-            self.get_logger().debug(f'Error reading battery: {e}')
+        avg = sum(v for _, v in self.samples) / len(self.samples)
+
+        if avg < self.critical_voltage:
+            if not self.critical_battery_warned:
+                self.get_logger().error(f'🔴 CRITICAL BATTERY: {avg:.2f}V - Stop and recharge immediately!')
+                self.speak_pub.publish(String(data='Critical battery. Stop and recharge immediately'))
+                self.critical_battery_warned = True
+                self.low_battery_warned = True
+        elif avg < self.low_voltage:
+            if not self.low_battery_warned:
+                self.get_logger().warn(f'⚠️  LOW BATTERY: {avg:.2f}V - Consider recharging soon!')
+                self.speak_pub.publish(String(data='Low battery warning'))
+                self.low_battery_warned = True
+        elif avg > self.low_voltage + self.recover_margin:
+            # Only re-arm once clearly recovered (e.g. after a battery swap)
+            self.low_battery_warned = False
+            self.critical_battery_warned = False
 
 
 def main(args=None):
     rclpy.init(args=args)
     battery_monitor = BatteryMonitor()
-    
     try:
         rclpy.spin(battery_monitor)
     except KeyboardInterrupt:
