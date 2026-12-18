@@ -27,14 +27,13 @@ keyboard_ctrl:
 
 battery_monitor:
   ros__parameters:
-    # Battery Monitor (INA219 sensor)
-    i2c_bus: 1                       # I2C bus number
-    ina219_address: 0x42             # INA219 I2C address
-    low_voltage_threshold: 9.5       # volts - show low battery warning
-    critical_voltage_threshold: 9.0  # volts - critical battery level
-    min_voltage: 6.0                 # volts - minimum valid reading
-    max_voltage: 13.0                # volts - maximum valid reading
-    update_rate: 5.0                 # Hz - how often to check battery
+    # Spoken warnings — voltage comes from esp32_bridge's /voltage topic
+    low_voltage_threshold: 9.5       # volts (10 s average) - "Low battery warning"
+    critical_voltage_threshold: 9.0  # volts (10 s average) - "Critical battery"
+    recover_margin: 0.3              # volts above low threshold before warnings re-arm
+    average_window: 10.0             # seconds of readings to average
+    min_voltage: 6.0                 # volts - ignore readings below this
+    max_voltage: 13.0                # volts - ignore readings above this
 
 speech_node:
   ros__parameters:
