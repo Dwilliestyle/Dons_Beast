@@ -23,6 +23,9 @@ Parameters:
   critical_voltage_threshold  volts, say "Critical battery..."
   recover_margin              volts above low threshold before warnings re-arm
   average_window              seconds of readings to average
+  low_repeat                  seconds between repeated low warnings
+  critical_repeat             seconds between repeated critical warnings
+  log_interval                seconds between voltage lines in the log
   min_voltage / max_voltage   readings outside this range are ignored
 """
 
@@ -38,10 +41,13 @@ class BatteryMonitor(Node):
     def __init__(self):
         super().__init__('battery_monitor')
 
-        self.declare_parameter('low_voltage_threshold', 10.0)
-        self.declare_parameter('critical_voltage_threshold', 9.5)
+        self.declare_parameter('low_voltage_threshold', 10.5)
+        self.declare_parameter('critical_voltage_threshold', 10.0)
         self.declare_parameter('recover_margin', 0.3)
         self.declare_parameter('average_window', 10.0)   # seconds
+        self.declare_parameter('low_repeat', 60.0)       # seconds
+        self.declare_parameter('critical_repeat', 20.0)  # seconds
+        self.declare_parameter('log_interval', 60.0)     # seconds
         self.declare_parameter('min_voltage', 6.0)
         self.declare_parameter('max_voltage', 13.0)
 
@@ -49,12 +55,16 @@ class BatteryMonitor(Node):
         self.critical_voltage = self.get_parameter('critical_voltage_threshold').value
         self.recover_margin = self.get_parameter('recover_margin').value
         self.window = self.get_parameter('average_window').value
+        self.low_repeat = self.get_parameter('low_repeat').value
+        self.critical_repeat = self.get_parameter('critical_repeat').value
+        self.log_interval = self.get_parameter('log_interval').value
         self.min_voltage = self.get_parameter('min_voltage').value
         self.max_voltage = self.get_parameter('max_voltage').value
 
         self.samples = deque()          # (timestamp, voltage)
-        self.low_battery_warned = False
-        self.critical_battery_warned = False
+        self.last_low_warning = None        # time of the last spoken warning, None = armed
+        self.last_critical_warning = None
+        self.last_log = None
 
         self.speak_pub = self.create_publisher(String, 'speak', 10)
         self.create_subscription(Float32, 'voltage', self.voltage_callback, 10)
@@ -79,21 +89,33 @@ class BatteryMonitor(Node):
             return
         avg = sum(v for _, v in self.samples) / len(self.samples)
 
+        now = time.time()
+
+        # Leave a voltage history in the log, so a shutdown can be explained afterwards
+        if self._due(self.last_log, self.log_interval, now):
+            self.get_logger().info(f'Battery: {avg:.2f}V')
+            self.last_log = now
+
         if avg < self.critical_voltage:
-            if not self.critical_battery_warned:
-                self.get_logger().error(f'🔴 CRITICAL BATTERY: {avg:.2f}V - Stop and recharge immediately!')
+            if self._due(self.last_critical_warning, self.critical_repeat, now):
+                self.get_logger().error(f'CRITICAL BATTERY: {avg:.2f}V - Stop and recharge immediately!')
                 self.speak_pub.publish(String(data='Critical battery. Stop and recharge immediately'))
-                self.critical_battery_warned = True
-                self.low_battery_warned = True
+                self.last_critical_warning = now
+                self.last_low_warning = now
         elif avg < self.low_voltage:
-            if not self.low_battery_warned:
-                self.get_logger().warn(f'⚠️  LOW BATTERY: {avg:.2f}V - Consider recharging soon!')
+            if self._due(self.last_low_warning, self.low_repeat, now):
+                self.get_logger().warn(f'LOW BATTERY: {avg:.2f}V - Recharge soon!')
                 self.speak_pub.publish(String(data='Low battery warning'))
-                self.low_battery_warned = True
+                self.last_low_warning = now
         elif avg > self.low_voltage + self.recover_margin:
             # Only re-arm once clearly recovered (e.g. after a battery swap)
-            self.low_battery_warned = False
-            self.critical_battery_warned = False
+            self.last_low_warning = None
+            self.last_critical_warning = None
+
+    @staticmethod
+    def _due(last, interval, now):
+        """True if this has never happened, or 'interval' seconds have passed."""
+        return last is None or now - last >= interval
 
 
 def main(args=None):
