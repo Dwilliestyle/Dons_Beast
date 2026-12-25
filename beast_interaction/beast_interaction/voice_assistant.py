@@ -23,6 +23,9 @@ from rclpy.executors import ExternalShutdownException
 # Shared with speech_node.py so the two take turns on the sound card
 AUDIO_LOCK = '/tmp/beast_audio.lock'
 
+
+# ---------- Question / answer helpers ----------
+
 # Words that mean the question is NOT about current conditions
 NOT_CURRENT = re.compile(
     r"\b(ever|records?|recorded|coldest|hottest|warmest|highest|lowest|average|normal|"
@@ -36,9 +39,7 @@ def is_current_weather(question):
         return False
     if 'weather' in q:
         return True
-    return bool(re.search(
-        r"\btemperature\b(\s+(like|right now|now|today|outside|currently))*"
-        r"(\s+(in|for|at|near)\b|$)", q))
+    return bool(re.search(r"\btemperature\b(\s+(like|right now|now|today|outside|currently))*(\s+(in|for|at|near)\b|$)", q))
 
 
 def weather_location(question):
@@ -48,9 +49,49 @@ def weather_location(question):
     if m:
         q = m.group(1)
     else:
-        q = re.sub(r"\b(what's|whats|what|how's|how|is|the|current|weather|"
-                   r"temperature|report|like|tell|me|give)\b", ' ', q)
+        q = re.sub(r"\b(what's|whats|what|how's|how|is|the|current|weather|temperature|report|like|tell|me|give)\b", ' ', q)
     return ' '.join(q.strip(' ?.').split())
+
+
+def clean_for_speech(text):
+    """Make search text sound natural: prefer Fahrenheit, spell out symbols."""
+    text = text.replace('\u2212', '-')
+    text = re.sub(r'-?[\d.,]+\s*°?\s*C\s*\((-?[\d.,]+\s*°?\s*F)\b[^)]*\)', r'\1', text)
+    text = re.sub(r'\s*\([^)]*\)', '', text)
+    text = re.sub(r'(?<!\w)-(?=\d)', 'minus ', text)
+    text = re.sub(r'(?<=\d)\s*°?\s*F\b', ' degrees Fahrenheit', text)
+    text = re.sub(r'(?<=\d)\s*°?\s*C\b', ' degrees Celsius', text)
+    return ' '.join(text.split())
+
+
+STOP_WORDS = set("what what's who who's when where which why how is are was were the a an of in on "
+                 "at for to do does did ever and it".split())
+
+
+def split_sentences(text):
+    """Split into sentences without breaking on 'St.', 'Dr.', 'Jan. 21', etc."""
+    text = re.sub(r'(?<=[a-z]\.)(?=[A-Z])', ' ', text)
+    return re.split(r'(?<!\bSt\.)(?<!\bDr\.)(?<!\bMr\.)(?<!\bMrs\.)(?<!\bMt\.)(?<!\b[A-Z]\.)'
+                    r'(?<=[.!?])\s+(?=[A-Z"])', text)
+
+
+def best_sentence(question, results):
+    """Return the sentence that best matches the question (None if nothing usable)."""
+    keywords = set(re.findall(r"[a-z0-9']+", question.lower())) - STOP_WORDS
+    wants_number = re.search(r'\b(temperature|when|how (many|much|old|tall|far|big|long|fast))\b',
+                             question.lower())
+    best, best_score = None, -1
+    for result in results:
+        for sentence in split_sentences(result.get('body', '')):
+            sentence = sentence.strip()
+            if not sentence or sentence.endswith('?'):
+                continue
+            score = len(keywords & set(re.findall(r"[a-z0-9']+", sentence.lower())))
+            if wants_number and re.search(r'\d', sentence):
+                score += 2
+            if score > best_score:
+                best, best_score = sentence, score
+    return clean_for_speech(best) if best else None
 
 
 class VoiceAssistant(Node):
@@ -261,14 +302,10 @@ class VoiceAssistant(Node):
             self.get_logger().info(f'Searching for: {question}')
             with DDGS() as ddgs:
                 results = list(ddgs.text(question, max_results=3))
-            if results:
-                answer = results[0].get('body', 'I could not find an answer')
-                answer = re.sub(r'\[\d+\]', '', answer)
-                answer = re.sub(r'\(\/.*?\/.*?\)', '', answer)
-                sentences = answer.split('. ')
-                return '. '.join(sentences[:2]).strip()
-            else:
-                return "I could not find an answer to that question"
+            for r in results:
+                r['body'] = re.sub(r'\[\d+\]', '', r.get('body', ''))   # drop [1] citations
+            answer = best_sentence(question, results)
+            return answer or "I could not find an answer to that question"
         except Exception as e:
             self.get_logger().error(f'Search error: {e}')
             return "Sorry, I had trouble searching for that"
