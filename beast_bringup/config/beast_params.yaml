@@ -28,10 +28,13 @@ keyboard_ctrl:
 battery_monitor:
   ros__parameters:
     # Spoken warnings — voltage comes from esp32_bridge's /voltage topic
-    low_voltage_threshold: 9.5       # volts (10 s average) - "Low battery warning"
-    critical_voltage_threshold: 9.0  # volts (10 s average) - "Critical battery"
+    low_voltage_threshold: 10.5      # volts (10 s average) - "Low battery warning"
+    critical_voltage_threshold: 10.0 # volts (10 s average) - "Critical battery"
     recover_margin: 0.3              # volts above low threshold before warnings re-arm
     average_window: 10.0             # seconds of readings to average
+    low_repeat: 60.0                 # seconds between repeated low warnings
+    critical_repeat: 20.0            # seconds between repeated critical warnings
+    log_interval: 60.0               # seconds between voltage lines in the log
     min_voltage: 6.0                 # volts - ignore readings below this
     max_voltage: 13.0                # volts - ignore readings above this
 
