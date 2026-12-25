@@ -11,10 +11,12 @@ import os
 import threading
 import time
 import math
+from collections import deque
 from geometry_msgs.msg import Twist
 from ddgs import DDGS
 import re
 from sensor_msgs.msg import Imu
+from std_msgs.msg import Float32
 from beast_msgs.srv import SetLEDBrightness
 from beast_interaction import sound_localizer
 from rclpy.signals import SignalHandlerOptions
@@ -51,6 +53,21 @@ def weather_location(question):
     else:
         q = re.sub(r"\b(what's|whats|what|how's|how|is|the|current|weather|temperature|report|like|tell|me|give)\b", ' ', q)
     return ' '.join(q.strip(' ?.').split())
+
+
+def local_topic(question):
+    """'time', 'date' or 'battery' if the Beast can answer by itself, else None."""
+    q = question.lower().replace("what's", 'what is').replace("how's", 'how is').strip(' ?.')
+    q = re.sub(r'\s+(right now|now|please)$', '', q)
+    if re.search(r"\bwhat time is it$|\bwhat is the (current )?time$|\btell me the time$", q):
+        return 'time'
+    if re.search(r"\bwhat day (is it|is today)( today)?$|\bwhat is (the |today's )(current )?date( today)?$"
+                 r"|\bwhat is today$|\btell me the date$", q):
+        return 'date'
+    if re.search(r"\byour battery\b|\bbattery (level|voltage|status|percentage)$"
+                 r"|\bhow is the battery$|\bhow much battery\b.*\byou\b|\byou low on battery$", q):
+        return 'battery'
+    return None
 
 
 def clean_for_speech(text):
@@ -101,6 +118,15 @@ class VoiceAssistant(Node):
         self._yaw = None
         self._cmd_vel_pub = self.create_publisher(Twist, '/cmd_vel', 10)
         self.create_subscription(Imu, '/imu/data', self._imu_cb, 10)
+
+        # Battery voltage from esp32_bridge, for "what's your battery level"
+        self.declare_parameter('battery_low', 10.5)        # keep in step with battery_monitor
+        self.declare_parameter('battery_critical', 10.0)
+        self.battery_low = self.get_parameter('battery_low').value
+        self.battery_critical = self.get_parameter('battery_critical').value
+        self._volts = deque(maxlen=100)                    # recent readings, averaged when asked
+        self._volts_time = 0.0
+        self.create_subscription(Float32, '/voltage', self._voltage_cb, 10)
 
         # LED service clients — one per IO channel
         self.light_client_io4 = self.create_client(SetLEDBrightness, 'ugv/set_headlights')
@@ -297,13 +323,55 @@ class VoiceAssistant(Node):
             if os.path.exists(filename):
                 os.remove(filename)
 
+    def answer_question(self, question):
+        """Pick who answers: the Beast itself, the weather service, or a web search."""
+        topic = local_topic(question)
+        if topic == 'time':
+            return self.get_time()
+        if topic == 'date':
+            return datetime.now().strftime('Today is %A, %B ') + f'{datetime.now():%-d, %Y}'
+        if topic == 'battery':
+            return self.get_battery()
+        if is_current_weather(question):
+            return self.get_weather(question)
+        return self.search_and_answer(question)
+
+    def get_time(self):
+        now = datetime.now()
+        hour = now.strftime('%-I')
+        if now.minute == 0:
+            minutes = ''
+        elif now.minute < 10:
+            minutes = f' oh {now.minute}'              # 8:07 -> "8 oh 7"
+        else:
+            minutes = f' {now.minute}'
+        return f"It's {hour}{minutes} {now.strftime('%p')}"
+
+    def get_battery(self):
+        volts = list(self._volts)
+        if not volts or time.time() - self._volts_time > 5.0:
+            return "I can't read my battery right now. Is bringup running?"
+        avg = sum(volts) / len(volts)
+        if avg < self.battery_critical:
+            state = 'That is critical. Please recharge me now.'
+        elif avg < self.battery_low:
+            state = 'That is low. Please recharge me soon.'
+        else:
+            state = 'That is good.'
+        return f'My battery is at {avg:.1f} volts. {state}'
+
+    def _voltage_cb(self, msg):
+        if 6.0 < msg.data < 13.0:                          # ignore bad readings
+            self._volts.append(msg.data)
+            self._volts_time = time.time()
+
     def search_and_answer(self, question):
         try:
             self.get_logger().info(f'Searching for: {question}')
             with DDGS() as ddgs:
                 results = list(ddgs.text(question, max_results=3))
             for r in results:
-                r['body'] = re.sub(r'\[\d+\]', '', r.get('body', ''))   # drop [1] citations
+                r['body'] = re.sub(r'\[(?:\d+|[a-z]|note \d+)\]', '', r.get('body', ''))   # drop [1], [a], [note 1]
             answer = best_sentence(question, results)
             return answer or "I could not find an answer to that question"
         except Exception as e:
@@ -314,7 +382,7 @@ class VoiceAssistant(Node):
         try:
             location = weather_location(question)
 
-            url = f'http://wttr.in/{location.replace(" ", "+")}?format="%l:+%C+%t+humidity+%h"'
+            url = f'http://wttr.in/{location.replace(" ", "+")}?format="%l:+%C,+%t,+humidity+%h"'
             result = subprocess.run(['curl', '-s', url], capture_output=True, text=True, timeout=30)
             weather = result.stdout.strip()
             self.get_logger().info(f'Raw weather: {weather}')
@@ -322,7 +390,7 @@ class VoiceAssistant(Node):
             weather = re.sub(r'[^\x00-\x7F]+', '', weather)
             weather = re.sub(r'\+', ' ', weather)
             weather = re.sub(r'\s+', ' ', weather)
-            weather = weather.replace('F ', ' degrees Fahrenheit ')
+            weather = re.sub(r'(?<=\d)F\b', ' degrees Fahrenheit', weather)
             weather = weather.replace('%', ' percent')
             weather = weather.replace('"', '')
             weather = weather.strip()
@@ -379,10 +447,7 @@ class VoiceAssistant(Node):
                         )
                         breath_thread.start()
 
-                        if is_current_weather(question):
-                            answer = self.get_weather(question)
-                        else:
-                            answer = self.search_and_answer(question)
+                        answer = self.answer_question(question)
                         self.get_logger().info(f'Answer: {answer}')
                         self.speak(answer)                    # blocking — waits for speech to finish
 
