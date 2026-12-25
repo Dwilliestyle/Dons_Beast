@@ -16,7 +16,12 @@ from datetime import datetime
 SPEED_OF_SOUND    = 343.0    # m/s at ~20°C
 MIC_SPACING       = 0.0381   # metres (1.5 inches)
 SAMPLE_RATE       = 48000    # Hz — native rate of the USB PnP soundboard
-MAX_DELAY_SAMPLES = int(np.ceil(MIC_SPACING / SPEED_OF_SOUND * SAMPLE_RATE))  # ~5
+MAX_DELAY_SAMPLES = int(np.ceil(MIC_SPACING / SPEED_OF_SOUND * SAMPLE_RATE))  # 6
+
+# Direction finding
+VOICE_BAND_HZ   = (300.0, 8000.0)   # ignore motor/fan rumble and hiss outside this range
+UPSAMPLE        = 8                 # estimate the delay to 1/8 of a sample
+CENTER_DEADBAND = 0.75              # samples - closer to 0 than this is straight ahead or behind
 
 # Mics face the REAR of the robot, so we flip the angle
 REAR_OFFSET_DEG = 180.0
@@ -85,15 +90,20 @@ def compute_tdoa(left, right):
     cc    = L * np.conj(R)
     denom = np.abs(cc)
     denom[denom < 1e-10] = 1e-10        # avoid divide-by-zero
-    gcc_phat = np.fft.irfft(cc / denom, fft_size)
+    cc = cc / denom
+
+    # PHAT gives every frequency an equal vote, so only let voice frequencies vote
+    freqs = np.fft.rfftfreq(fft_size, 1.0 / SAMPLE_RATE)
+    cc[(freqs < VOICE_BAND_HZ[0]) | (freqs > VOICE_BAND_HZ[1])] = 0
+
+    # A longer inverse FFT interpolates between samples
+    gcc_phat = np.fft.irfft(cc, fft_size * UPSAMPLE)
 
     # Only search within the physically possible delay range
-    lags = np.concatenate([
-        gcc_phat[-MAX_DELAY_SAMPLES:],
-        gcc_phat[:MAX_DELAY_SAMPLES + 1]
-    ])
-    peak = np.argmax(lags) - MAX_DELAY_SAMPLES
-    return int(peak)          # samples
+    max_lag = MAX_DELAY_SAMPLES * UPSAMPLE
+    lags = np.concatenate([gcc_phat[-max_lag:], gcc_phat[:max_lag + 1]])
+    peak = np.argmax(lags) - max_lag
+    return peak / UPSAMPLE    # samples (can be fractional)
 
 
 def delay_to_angle(delay_samples):
@@ -129,7 +139,7 @@ def localize():
 
     delay = compute_tdoa(left, right)
     angle = delay_to_angle(delay)
-    print(f'[sound_localizer] delay={delay} samples  angle={angle:.1f}°')
+    print(f'[sound_localizer] delay={delay:.2f} samples  angle={angle:.1f}°')
     return angle
 
 def start_stereo_capture(duration=3, device='plughw:CARD=USBAudio,DEV=0'):
@@ -158,10 +168,10 @@ def localize_file(filename, window_sec=0.5):
         left, right = left[start:start + win], right[start:start + win]
 
     delay = compute_tdoa(left, right)
-    if delay == 0:
-        print('[sound_localizer] delay=0 — front/back ambiguous, not turning')
+    if abs(delay) < CENTER_DEADBAND:
+        print(f'[sound_localizer] delay={delay:.2f} — front/back ambiguous, not turning')
         return None
 
     angle = delay_to_angle(delay)
-    print(f'[sound_localizer] delay={delay} samples  angle={angle:.1f}°')
+    print(f'[sound_localizer] delay={delay:.2f} samples  angle={angle:.1f}°')
     return angle
