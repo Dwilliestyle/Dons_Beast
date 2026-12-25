@@ -169,8 +169,8 @@ def localize_file(filename, window_sec=0.5):
 
     delay = compute_tdoa(left, right)
     if abs(delay) < CENTER_DEADBAND:
-        print(f'[sound_localizer] delay={delay:.2f} — front/back ambiguous, not turning')
-        return None
+        print(f'[sound_localizer] delay={delay:.2f} — straight ahead or straight behind')
+        return 180.0
 
     angle = delay_to_angle(delay)
     print(f'[sound_localizer] delay={delay:.2f} samples  angle={angle:.1f}°')

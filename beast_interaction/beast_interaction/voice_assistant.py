@@ -18,7 +18,7 @@ import re
 from sensor_msgs.msg import Imu
 from std_msgs.msg import Float32
 from beast_msgs.srv import SetLEDBrightness
-from beast_interaction import sound_localizer
+from beast_interaction import face_finder, sound_localizer
 from rclpy.signals import SignalHandlerOptions
 from rclpy.executors import ExternalShutdownException
 
@@ -127,6 +127,14 @@ class VoiceAssistant(Node):
         self._volts = deque(maxlen=100)                    # recent readings, averaged when asked
         self._volts_time = 0.0
         self.create_subscription(Float32, '/voltage', self._voltage_cb, 10)
+
+        # Front camera, used to tell a speaker in front from one behind
+        self.declare_parameter('use_camera', True)
+        self.declare_parameter('camera_index', 0)          # /dev/video0
+        self.declare_parameter('camera_half_fov', 75.0)    # degrees from centre to the picture's edge
+        self.use_camera = self.get_parameter('use_camera').value
+        self.camera_index = self.get_parameter('camera_index').value
+        self.camera_half_fov = self.get_parameter('camera_half_fov').value
 
         # LED service clients — one per IO channel
         self.light_client_io4 = self.create_client(SetLEDBrightness, 'ugv/set_headlights')
@@ -427,8 +435,7 @@ class VoiceAssistant(Node):
                     # Localize the speaker and rotate to face them
                     
                     if angle is not None:
-                        self.get_logger().info(f'Speaker at {angle:.1f}° — rotating to face')
-                        self.rotate_to_angle(angle)
+                        self.face_speaker(angle)
                     self.speak(self.wake_reply)
 
                     self.get_logger().info('Listening for question...')
@@ -465,8 +472,37 @@ class VoiceAssistant(Node):
         self._yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y),
                                1.0 - 2.0 * (q.y * q.y + q.z * q.z))
 
+    def face_speaker(self, rear_angle):
+        """Turn to the speaker, using the camera to choose between front and back."""
+        front_angle = face_finder.mirror_to_front(rear_angle)
+        target = rear_angle
+
+        # Near +/-90 the two positions are almost the same, so there is nothing to choose
+        if self.use_camera and abs(rear_angle - front_angle) > 30.0:
+            in_front = None
+            try:
+                in_front = face_finder.speaker_in_front(
+                    front_angle, self.camera_index, self.camera_half_fov)
+            except Exception as e:
+                self.get_logger().warn(f'Camera check failed: {e}')
+            if in_front:
+                target = front_angle
+                self.get_logger().info('Face seen in front')
+            elif in_front is False:
+                self.get_logger().info('No face in front — speaker must be behind')
+            else:
+                self.get_logger().warn('Camera not available — cannot tell front from back')
+                if rear_angle == 180.0:
+                    return                             # a blind half turn would be a guess
+
+        if abs(target) < 10.0:
+            self.get_logger().info('Already facing the speaker')
+            return
+        self.get_logger().info(f'Speaker at {target:.1f}° — rotating to face')
+        self.rotate_to_angle(target)
+
     def rotate_to_angle(self, angle_deg, max_speed=1.5, tolerance_deg=5.0,
-                        coast_deg=10.0, timeout=8.0):
+                        coast_deg=10.0, timeout=12.0):
         """Closed-loop turn using IMU yaw. Positive = left (CCW)."""
         if self._yaw is None:
             self.get_logger().warn('No IMU data — skipping turn')
