@@ -23,6 +23,35 @@ from rclpy.executors import ExternalShutdownException
 # Shared with speech_node.py so the two take turns on the sound card
 AUDIO_LOCK = '/tmp/beast_audio.lock'
 
+# Words that mean the question is NOT about current conditions
+NOT_CURRENT = re.compile(
+    r"\b(ever|records?|recorded|coldest|hottest|warmest|highest|lowest|average|normal|"
+    r"history|historical|usually|typical|yesterday|tomorrow|last|next|forecast|was|will)\b")
+
+
+def is_current_weather(question):
+    """True only for questions wttr.in can answer (conditions right now)."""
+    q = question.lower()
+    if NOT_CURRENT.search(q):
+        return False
+    if 'weather' in q:
+        return True
+    return bool(re.search(
+        r"\btemperature\b(\s+(like|right now|now|today|outside|currently))*"
+        r"(\s+(in|for|at|near)\b|$)", q))
+
+
+def weather_location(question):
+    """Pull just the place name out of the question ('' if none given)."""
+    q = re.sub(r"\b(right now|today|tonight|currently|outside|now)\b", ' ', question.lower())
+    m = re.search(r"\b(?:in|for|at|near)\s+(.+)", q)
+    if m:
+        q = m.group(1)
+    else:
+        q = re.sub(r"\b(what's|whats|what|how's|how|is|the|current|weather|"
+                   r"temperature|report|like|tell|me|give)\b", ' ', q)
+    return ' '.join(q.strip(' ?.').split())
+
 
 class VoiceAssistant(Node):
     def __init__(self):
@@ -246,13 +275,7 @@ class VoiceAssistant(Node):
 
     def get_weather(self, question):
         try:
-            location = question.lower()
-            for phrase in ['what is the current weather in', 'what is the current weather for',
-                           'what is the weather report for', 'what is the weather in',
-                           'what is the temperature in', 'weather in', 'temperature in',
-                           'weather for', 'temperature for', 'what is the weather',
-                           'what is the current']:
-                location = location.replace(phrase, '').strip()
+            location = weather_location(question)
 
             url = f'http://wttr.in/{location.replace(" ", "+")}?format="%l:+%C+%t+humidity+%h"'
             result = subprocess.run(['curl', '-s', url], capture_output=True, text=True, timeout=30)
@@ -319,7 +342,7 @@ class VoiceAssistant(Node):
                         )
                         breath_thread.start()
 
-                        if 'weather' in question.lower() or 'temperature' in question.lower():
+                        if is_current_weather(question):
                             answer = self.get_weather(question)
                         else:
                             answer = self.search_and_answer(question)
